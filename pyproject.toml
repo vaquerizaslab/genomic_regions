@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "genomic_regions"
+version = "0.1.0"
+description = "Consistently handle genomic regions"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Operating System :: POSIX",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "pandas",
+    "numpy",
+    "pybedtools>=0.8.0",
+    "pysam",
+    "pyBigWig",
+    "intervaltree",
+]
+
+[project.scripts]
+convert-regions = "genomic_regions.cli:main"
+
+[project.urls]
+Documentation = "https://vaquerizaslab.github.io/genomic_regions"
+Source = "https://github.com/vaquerizaslab/genomic_regions"
+
+[tool.setuptools.packages.find]
+include = ["genomic_regions", "genomic_regions.*"]

@@ -51,7 +51,7 @@ separate interval tree, which is stored in a :code:`dict`:
 
     class RegionWrapper(RegionBased):
         def __init__(self, regions):
-            super(RegionWrapper, self).__init__()
+            super().__init__()
 
             region_intervals = defaultdict(list)  # temporary variable used to hold intervals
 

@@ -15,10 +15,6 @@ import subprocess
 
 import numpy as np
 
-try:
-    from itertools import izip as zip
-except ImportError:
-    pass
 import os
 
 # configure logging
@@ -31,14 +27,17 @@ __all__ = ['write_bed', 'write_bigwig', 'write_gff']
 def create_temporary_copy(src_file_name, preserve_extension=True):
     """
     Copies the source file into a temporary file.
-    Returns a _TemporaryFileWrapper, whose destructor deletes the temp file
-    (i.e. the temp file is deleted when the object goes out of scope).
+
+    The caller is responsible for deleting the copy.
+
+    :return: path of the temporary copy
     """
     src_file_name = os.path.expanduser(src_file_name)
     tf_suffix = ''
     if preserve_extension:
         _, tf_suffix = os.path.splitext(src_file_name)
     tf = tempfile.NamedTemporaryFile(suffix=tf_suffix, delete=False)
+    tf.close()
     shutil.copy2(src_file_name, tf.name)
 
     logger.debug("Working from temporary output file: {}. "
@@ -177,8 +176,6 @@ def write_bigwig(file_name, regions, mode='w', score_field='score',
     :return: Path to output BigWig file
     """
     logger.debug("Writing output...")
-    bw = pyBigWig.open(file_name, mode)
-    # write header
 
     chromosomes = []
     chromosome_lengths = defaultdict(int)
@@ -187,15 +184,13 @@ def write_bigwig(file_name, regions, mode='w', score_field='score',
     interval_ends = []
     interval_values = []
     for region in regions:
-        if not isinstance(region.chromosome, str):
-            chromosome = region.chromosome.decode() if isinstance(region.chromosome, bytes) \
-                else region.chromosome.encode('ascii', 'ignore')
-        else:
-            chromosome = region.chromosome
+        chromosome = region.chromosome
+        if isinstance(chromosome, bytes):
+            chromosome = chromosome.decode()
 
         if chromosome not in chromosome_lengths:
             chromosomes.append(chromosome)
-        chromosome_lengths[chromosome] = region.end
+        chromosome_lengths[chromosome] = max(chromosome_lengths[chromosome], region.end)
 
         interval_chromosomes.append(chromosome)
         interval_starts.append(region.start - 1)
@@ -206,8 +201,13 @@ def write_bigwig(file_name, regions, mode='w', score_field='score',
             score = np.nan
         interval_values.append(score)
 
+    if len(chromosomes) == 0:
+        raise ValueError("No regions to write to BigWig file {}".format(file_name))
+
     if chromosome_sizes is None:
         chromosome_sizes = chromosome_lengths
+
+    bw = pyBigWig.open(file_name, mode)
 
     header = []
     for chromosome in chromosomes:

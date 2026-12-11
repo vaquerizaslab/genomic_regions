@@ -127,7 +127,7 @@ modify the region in place using :code:`copy=True`.
     print(new_region)  # chr12:11500000-19000000
     print(region)  # chr12:12500000-18000000
     region.expand(relative=1.5, copy=False)
-    print(region)  # chr12:4250000-26250000
+    print(region)  # chr12:4249999-26250001
 
 
 You can also easily move a region on the same chromosome by adding or subtracting base
@@ -168,7 +168,7 @@ Similarly, you can get the extent of the overlap in base pairs:
 .. code:: python
 
     region = gr.as_region('chr12:12.5Mb-18Mb')
-    region.overlap('chr12:11Mb-13Mb')  # 500000
+    region.overlap('chr12:11Mb-13Mb')  # 500001
     region.overlap('chr12:11Mb-11.5Mb')  # 0
 
 

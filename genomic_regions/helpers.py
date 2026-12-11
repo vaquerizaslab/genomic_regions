@@ -2,9 +2,12 @@
 Helper functions for working with genomic regions.
 """
 
-import re
-import numpy as np
 import binascii
+import gzip
+import re
+import zlib
+
+import numpy as np
 
 
 BIGWIG_MAGIC = b'26fc8f88'
@@ -50,7 +53,7 @@ def str_to_int(num_string, decimal_separator='.', thousand_separator=','):
             i += 1
 
         try:
-            number = float(num_string[:i])
+            number = float(num_string[:i].replace(decimal_separator, '.'))
             suffix = num_string[i:]
 
             multipliers = {
@@ -64,7 +67,8 @@ def str_to_int(num_string, decimal_separator='.', thousand_separator=','):
                 'b': 1,
             }
 
-            return int(number * multipliers[suffix])
+            # round: e.g. 2.01 * 1000000 is 2009999.9999999998 in floating point
+            return int(round(number * multipliers[suffix]))
         except (KeyError, ValueError):
             raise ValueError("Cannot convert '{}' to integer!".format(num_string))
 
@@ -143,7 +147,12 @@ def is_sam_or_bam(file_name):
         hexString = binascii.hexlify(head)
 
         if hexString == BAM_MAGIC:
-            return True
+            # BGZF header: also used by bgzipped BED/GFF/VCF, so check the content
+            try:
+                with gzip.open(file_name, 'rb') as bgzf:
+                    return bgzf.read(4) == b'BAM\x01'
+            except (OSError, EOFError, zlib.error):
+                return False
 
     try:
         with open(file_name, 'r') as f:

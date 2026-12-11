@@ -148,9 +148,9 @@ scores falling into each bin, weighted by the size of the associated region.
     for region in br:
         print(region, region.score)
 
-    # chr1:1-3333333 16.169993267997317
-    # chr1:3333334-6666666 49.336625414171024
-    # chr1:6666667-9999999 82.49999029411201
+    # chr1:1-3333333 16.16999831699983
+    # chr1:3333334-6666667 49.5
+    # chr1:6666668-10000000 82.83000168300016
 
 Alternatively, you can specify a :code:`bin_size`:
 
@@ -161,12 +161,15 @@ Alternatively, you can specify a :code:`bin_size`:
     for region in br:
         print(region, region.score)
 
-    # chr1:1-3000000 14.500000000000004
-    # chr1:3000001-6000000 44.50000000000001
-    # chr1:6000001-9000000 74.50000000000001
+    # chr1:1-3000000 14.5
+    # chr1:3000001-6000000 44.5
+    # chr1:6000001-9000000 74.5
+    # chr1:9000001-10000000 94.5
 
-Note that when choosing a :code:`bin_size` directly, partial bins at the end of the
-interval will be omitted.
+Note that when choosing a :code:`bin_size` directly, the last bin is shorter if the
+interval is not a multiple of :code:`bin_size`. When choosing the number of
+:code:`bins`, bin boundaries are rounded to whole base pairs, so bins can differ
+in size by 1bp.
 
 You can control different aspects of the binning with additional parameters. Most
 importantly, you can smooth the scores by choosing a :code:`smoothing_window` size

@@ -6,7 +6,6 @@ import os
 import random
 from collections import defaultdict
 
-from future.utils import string_types
 from pybedtools.helpers import chromsizes
 
 from .files import read_chromosome_sizes
@@ -38,9 +37,11 @@ def randomize_regions(original_regions, chromosome_sizes=None, method='unconstra
                    'attribute': Keeps region locations, but shuffles a specific
                    region attribute instead (specified by attribute parameter)
     :param attribute: attribute to shuffle in 'attribute' mode. Default: score
-    :param preserve_attributes: Randomised region will preserve the attributes
-                                of the original regions
-    :param sort: Sort region list before randomising
+    :param preserve_attributes: True: randomised regions keep all attributes
+                                of the original regions; a list of attribute
+                                names: keep only these; False/None: keep none
+    :param sort: Sort region list before randomising. The 'spacing' method
+                 always measures spacings between start-sorted regions.
     :return: list of randomised regions
     """
     random_regions = []
@@ -63,6 +64,8 @@ def randomize_regions(original_regions, chromosome_sizes=None, method='unconstra
         random_regions = _random_regions_attribute(original_regions, attribute=attribute,
                                                    preserve_attributes=preserve_attributes,
                                                    _attributes=attributes)
+    else:
+        raise ValueError("Unknown randomization method '{}'".format(method))
 
     return random_regions
 
@@ -91,9 +94,11 @@ def iter_randomized_regions(original_regions, iterations=1, chromosome_sizes=Non
                    'attribute': Keeps region locations, but shuffles a specific
                    region attribute instead (specified by attribute parameter)
     :param attribute: attribute to shuffle in 'attribute' mode. Default: score
-    :param preserve_attributes: Randomised region will preserve the attributes
-                                of the original regions
-    :param sort: Sort region list before randomising
+    :param preserve_attributes: True: randomised regions keep all attributes
+                                of the original regions; a list of attribute
+                                names: keep only these; False/None: keep none
+    :param sort: Sort region list before randomising. The 'spacing' method
+                 always measures spacings between start-sorted regions.
     :return: iterator over lists of randomised regions
     """
     if method == 'unconstrained':
@@ -143,10 +148,28 @@ def chromosome_regions(original_regions, sort=True):
     return cr
 
 
+def _preserved_attributes(region, preserve_attributes, protected_attributes=('chromosome', 'start', 'end')):
+    """
+    Attributes of region to copy to its randomised version.
+
+    :param preserve_attributes: True (all), False/None (none) or a list of names
+    :return: dict {name: value}
+    """
+    if preserve_attributes is None or preserve_attributes is False:
+        return {}
+    attributes = {}
+    for a in region.attributes:
+        if a in protected_attributes:
+            continue
+        if preserve_attributes is True or a in preserve_attributes:
+            attributes[a] = getattr(region, a)
+    return attributes
+
+
 def _random_regions_unconstrained(original_regions, chromosome_sizes, preserve_attributes=False):
     random_regions = []
 
-    if isinstance(chromosome_sizes, string_types):
+    if isinstance(chromosome_sizes, str):
         if os.path.isfile(os.path.expanduser(chromosome_sizes)):
             chromosome_sizes = read_chromosome_sizes(chromosome_sizes)
         else:
@@ -155,18 +178,13 @@ def _random_regions_unconstrained(original_regions, chromosome_sizes, preserve_a
             for chromosome, (start, end) in chromsizes(genome).items():
                 chromosome_sizes[chromosome] = end
 
-    protected_attributes = {'chromosome', 'start', 'end'}
     for region in original_regions:
         if region.chromosome not in chromosome_sizes:
             continue
-        max_d = chromosome_sizes[region.chromosome] - len(region)
+        max_d = chromosome_sizes[region.chromosome] - len(region) + 1
         random_start = random.randint(1, max_d)
-        random_end = random_start + len(region)
-        attributes = {}
-        if preserve_attributes:
-            for a in region.attributes:
-                if a not in protected_attributes:
-                    attributes[a] = getattr(region, a)
+        random_end = random_start + len(region) - 1
+        attributes = _preserved_attributes(region, preserve_attributes)
 
         random_region = GenomicRegion(chromosome=region.chromosome, start=random_start, end=random_end,
                                       **attributes)
@@ -186,6 +204,8 @@ def _random_regions_spacing(original_regions, sort=False, preserve_attributes=Fa
         cr = chromosome_regions(original_regions, sort=sort)
 
     for chromosome, regions in cr.items():
+        # spacings are only meaningful between neighbouring regions
+        regions = sorted(regions, key=lambda x: x.start)
         spacing_lens = []
         for i in range(len(regions) - 1):
             length = regions[i + 1].start - regions[i].end
@@ -194,25 +214,15 @@ def _random_regions_spacing(original_regions, sort=False, preserve_attributes=Fa
         current_start = regions[0].start
         shuffled_regions = sorted(regions, key=lambda *args: random.random())
         shuffled_spacings = sorted(spacing_lens, key=lambda *args: random.random())
-        protected_attributes = {'chromosome', 'start', 'end'}
         for i in range(len(shuffled_regions)):
             region_len = len(shuffled_regions[i])
-            attributes = {}
-            if isinstance(preserve_attributes, bool):
-                if preserve_attributes:
-                    for a in shuffled_regions[i].attributes:
-                        if a not in protected_attributes:
-                            attributes[a] = getattr(shuffled_regions[i], a)
-            elif preserve_attributes is not None:
-                for a in shuffled_regions[i].attributes:
-                    if a not in protected_attributes and a in preserve_attributes:
-                        attributes[a] = getattr(shuffled_regions[i], a)
-            random_region = GenomicRegion(start=current_start, end=current_start + region_len,
+            attributes = _preserved_attributes(shuffled_regions[i], preserve_attributes)
+            random_region = GenomicRegion(start=current_start, end=current_start + region_len - 1,
                                           chromosome=chromosome, **attributes)
 
             random_regions.append(random_region)
             if i < len(spacing_lens):
-                current_start += region_len + shuffled_spacings[i]
+                current_start += region_len - 1 + shuffled_spacings[i]
     return random_regions
 
 
@@ -230,10 +240,8 @@ def _random_regions_attribute(original_regions, attribute='score', preserve_attr
     attributes = sorted(attributes, key=lambda *args: random.random())
 
     for i, region in enumerate(original_regions):
-        if preserve_attributes:
-            random_region = region.copy()
-        else:
-            random_region = GenomicRegion(chromosome=region.chromosome, start=region.start, end=region.end)
+        random_region = GenomicRegion(chromosome=region.chromosome, start=region.start, end=region.end,
+                                      **_preserved_attributes(region, preserve_attributes))
         random_region.set_attribute(attribute, attributes[i])
 
         random_regions.append(random_region)

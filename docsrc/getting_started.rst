@@ -50,7 +50,7 @@ try:
    pip install --user genomic_regions
 
 You can also directly download the genomic_regions source code from Github by cloning its repository.
-The installation is then done via setup.py:
+Then install it with pip from the repository root:
 
 .. code:: bash
 
@@ -58,4 +58,4 @@ The installation is then done via setup.py:
    cd genomic_regions
    pip install .
 
-genomic_regions can now be imported as a Python (2.6+, 3.4+) module
+genomic_regions can now be imported as a Python (3.9+) module

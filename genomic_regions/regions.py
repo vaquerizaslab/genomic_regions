@@ -19,8 +19,7 @@ will figure out the underlying file type automatically. Please refer to the
 documentation for further details.
 """
 
-from __future__ import division, print_function
-
+import math
 import os.path
 
 import numpy as np
@@ -31,18 +30,12 @@ from .files import write_bigwig, write_bed, write_gff
 from .helpers import natural_sort, str_to_int, apply_sliding_func, intervals_weighted_mean, \
     is_bigwig_or_bigbed, is_sam_or_bam
 
-try:
-    from itertools import izip as zip
-except ImportError:
-    pass
 from collections import defaultdict
 import copy
 import re
 import shlex
 import warnings
 from bisect import bisect_left
-from future.utils import string_types
-from builtins import object
 import pandas
 import pyBigWig
 import intervaltree
@@ -74,11 +67,40 @@ def as_region(region):
     :param region: str or :class:`~GenomicRegion`
     :return: :class:`~GenomicRegion`
     """
-    if isinstance(region, string_types):
+    if isinstance(region, str):
         return GenomicRegion.from_string(region)
     elif isinstance(region, GenomicRegion):
         return region
     raise ValueError("region parameter cannot be converted to GenomicRegion!")
+
+
+def _normalise_strand(strand):
+    """
+    Convert the accepted strand representations to 1, -1 or None.
+
+    Unrecognised values are returned unchanged.
+    """
+    if isinstance(strand, str):
+        if strand in ('+', '+1', '1'):
+            return 1
+        if strand in ('-', '-1'):
+            return -1
+        if strand in ('.', '0'):
+            return None
+        return strand
+    if strand is not None and strand == 0:
+        return None
+    return strand
+
+
+def _is_missing(value):
+    """True for None and float NaN, the package's representations of a missing value."""
+    if value is None:
+        return True
+    try:
+        return bool(np.isnan(value))
+    except TypeError:
+        return False
 
 
 def merge_overlapping_regions(regions):
@@ -93,6 +115,8 @@ def merge_overlapping_regions(regions):
     :return: :class:`list` of merged :class:`~GenomicRegion` objects
     """
     sorted_regions = sorted(regions, key=lambda r: (r.chromosome, r.start))
+    if len(sorted_regions) == 0:
+        return []
 
     merged_regions = []
     current_regions = []
@@ -101,7 +125,7 @@ def merge_overlapping_regions(regions):
         if len(current_regions) == 0:
             current_regions.append(region)
             last_end = region.end
-        elif region.chromosome == current_regions[0].chromosome and region.start < last_end:
+        elif region.chromosome == current_regions[0].chromosome and region.start <= last_end:
             current_regions.append(region)
             last_end = max(last_end, region.end)
         else:
@@ -170,7 +194,7 @@ def load(file_name, *args, **kwargs):
             f = Bedpe(file_name, *args, **kwargs)
             _ = f.regions[0]
             return f
-        except (ValueError, TypeError) as e:
+        except (ValueError, TypeError, IndexError) as e:
             logger.debug("Not a BEDPE file (exception: {})".format(e))
 
     # Bedtools
@@ -195,7 +219,7 @@ def load(file_name, *args, **kwargs):
     raise ValueError("File type not recognised ({}).".format(file_name))
 
 
-class GenomicRegion(object):
+class GenomicRegion:
     """
     Class representing a genomic region.
 
@@ -205,11 +229,11 @@ class GenomicRegion(object):
 
     .. attribute:: start
 
-        Start position of the region in base pairs
+        Start position of the region in base pairs (1-based, inclusive)
 
     .. attribute:: end
 
-        End position of the region in base pairs
+        End position of the region in base pairs (1-based, inclusive)
 
     .. attribute:: strand
 
@@ -230,8 +254,8 @@ class GenomicRegion(object):
         :param chromosome: Name of the chromosome this region is located on
         :param start: Start position of the region in base pairs
         :param end: End position of the region in base pairs
-        :param strand: Strand this region is on. Can be a str ('+', '-', '.'),
-                       None, or an int (+1, -1)
+        :param strand: Strand this region is on. Can be a str ('+', '-', '.',
+                       '+1', '-1', '1'), None, or an int (+1, -1)
         :param ix: Index of the region in the context of a set of genomic
                    regions.
         """
@@ -239,13 +263,7 @@ class GenomicRegion(object):
         if end is None:
             end = start
         self.end = end
-        if strand == "+":
-            strand = 1
-        elif strand == "-":
-            strand = -1
-        elif strand == 0 or strand == "0" or strand == ".":
-            strand = None
-        self.strand = strand
+        self.strand = _normalise_strand(strand)
         self.chromosome = chromosome.decode() if isinstance(chromosome, bytes) else chromosome
         self.ix = ix
 
@@ -260,11 +278,17 @@ class GenomicRegion(object):
         If you do not care about this, you can also use
         region.<attribute> = <value> directly.
 
+        The 'strand' attribute is normalised to 1, -1 or None, as in the
+        constructor.
+
         :param attribute: Name of the attribute to be set
         :param value: Value of the attribute to be set
         """
-        setattr(self, attribute.decode() if isinstance(attribute, bytes) else attribute,
-                value.decode() if isinstance(value, bytes) else value)
+        attribute = attribute.decode() if isinstance(attribute, bytes) else attribute
+        value = value.decode() if isinstance(value, bytes) else value
+        if attribute == 'strand':
+            value = _normalise_strand(value)
+        setattr(self, attribute, value)
 
     @property
     def attributes(self):
@@ -391,7 +415,7 @@ class GenomicRegion(object):
         if region.chromosome != self.chromosome:
             return 0
 
-        return max(0, min(self.end, region.end) - max(self.start, region.start))
+        return max(0, min(self.end, region.end) - max(self.start, region.start) + 1)
 
     def contains(self, region):
         """
@@ -505,13 +529,22 @@ class GenomicRegion(object):
         return GenomicRegion(**d)
 
     def __eq__(self, other):
-        return self._equals(other)
+        if not isinstance(other, GenomicRegion) and not isinstance(other, str):
+            return NotImplemented
+        try:
+            return self._equals(other)
+        except ValueError:
+            # string that is not a valid region
+            return False
 
     def __ne__(self, other):
-        return not self._equals(other)
+        equal = self.__eq__(other)
+        if equal is NotImplemented:
+            return NotImplemented
+        return not equal
 
     def __len__(self):
-        return int(self.end) - int(self.start)
+        return int(self.end) - int(self.start) + 1
 
     def as_bed_line(self, score_field='score', name_field='name'):
         """
@@ -527,13 +560,15 @@ class GenomicRegion(object):
             score = getattr(self, score_field)
         except AttributeError:
             score = '.'
+        if _is_missing(score):
+            score = '.'
 
         try:
             name = getattr(self, name_field)
         except AttributeError:
             name = '.'
 
-        return "{}\t{}\t{}\t{}\t{}\t{}".format(self.chromosome, self.start, self.end,
+        return "{}\t{}\t{}\t{}\t{}\t{}".format(self.chromosome, self.start - 1, self.end,
                                                name, score, self.strand_string)
 
     def as_gff_line(self, source_field='source', feature_field='feature', score_field='score',
@@ -564,9 +599,16 @@ class GenomicRegion(object):
             feature = '.'
 
         try:
-            score = "{:{float_format}}".format(getattr(self, score_field), float_format=float_format)
+            score = getattr(self, score_field)
         except AttributeError:
+            score = None
+        if _is_missing(score):
             score = '.'
+        else:
+            try:
+                score = "{:{float_format}}".format(score, float_format=float_format)
+            except (TypeError, ValueError):
+                score = str(score)
 
         try:
             frame = getattr(self, frame_field)
@@ -581,12 +623,15 @@ class GenomicRegion(object):
                 a = getattr(self, attribute)
                 if isinstance(a, float):
                     a = "{:{float_format}}".format(a, float_format=float_format)
-                elif isinstance(a, string_types):
+                elif isinstance(a, str):
                     a = '"{}"'.format(a)
                 group += '{} {}; '.format(attribute, a)
 
+        if group == '':
+            group = '.'
+
         return "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}".format(self.chromosome, source,
-                                                           feature, self.start + 1,
+                                                           feature, self.start,
                                                            self.end, score,
                                                            self.strand_string, frame,
                                                            group)
@@ -645,10 +690,10 @@ class GenomicRegion(object):
         new_region = self.copy() if copy else self
         if from_center:
             center = self.center
-            new_region.start = max(0, int(center) - extend_left_bp)
+            new_region.start = max(1, int(center) - extend_left_bp)
             new_region.end = int(center) + extend_right_bp
         else:
-            new_region.start = max(0, int(self.start) - extend_left_bp)
+            new_region.start = max(1, int(self.start) - extend_left_bp)
             new_region.end = int(self.end) + extend_right_bp
         return new_region
 
@@ -677,7 +722,7 @@ class GenomicRegion(object):
         return region
 
 
-class RegionBased(object):
+class RegionBased:
     """
     Base class for working with genomic regions.
 
@@ -735,6 +780,8 @@ class RegionBased(object):
         return self._region_len()
 
     def __getitem__(self, item):
+        if isinstance(item, str) or isinstance(item, GenomicRegion):
+            return self.region_subset(item)
         return self._get_regions(item)
 
     def __iter__(self):
@@ -752,7 +799,7 @@ class RegionBased(object):
         :return: RegionIter
         """
 
-        class RegionIter(object):
+        class RegionIter:
             def __init__(self, region_based):
                 self._region_based = region_based
 
@@ -764,7 +811,7 @@ class RegionBased(object):
 
             def _fix_chromosome(self, regions):
                 for r in regions:
-                    r.fix_chromosome(copy=True)
+                    yield r.fix_chromosome(copy=True)
 
             def __call__(self, key=None, *args, **kwargs):
                 fix_chromosome = kwargs.pop('fix_chromosome', False)
@@ -772,7 +819,7 @@ class RegionBased(object):
                 if key is None:
                     iterator = self._region_based._region_iter(*args, **kwargs)
                 else:
-                    if isinstance(key, string_types) or isinstance(key, GenomicRegion):
+                    if isinstance(key, str) or isinstance(key, GenomicRegion):
                         iterator = self._region_based.region_subset(key, *args, **kwargs)
                     else:
                         iterator = self._region_based._get_regions(key, *args, **kwargs)
@@ -783,7 +830,7 @@ class RegionBased(object):
                     return iterator
 
             def __getitem__(self, item):
-                if isinstance(item, string_types) or isinstance(item, GenomicRegion):
+                if isinstance(item, str) or isinstance(item, GenomicRegion):
                     return self._region_based.region_subset(item)
                 return self._region_based._get_regions(item)
 
@@ -793,17 +840,22 @@ class RegionBased(object):
         """
         Take any object that can be interpreted as a region and return a :class:`GenomicRegion`.
 
+        Missing bounds are filled in on a copy; a :class:`GenomicRegion`
+        passed in is never modified.
+
         :param region: Any object interpretable as genomic region (string, :class:`GenomicRegion`)
         :return: :class:`GenomicRegion`
         """
-        if isinstance(region, string_types):
+        if isinstance(region, str):
             region = GenomicRegion.from_string(region)
 
-        if isinstance(region, GenomicRegion):
-            if region.start is None and self._estimate_region_bounds:
+        if isinstance(region, GenomicRegion) and self._estimate_region_bounds \
+                and (region.start is None or region.end is None):
+            region = region.copy()
+            if region.start is None:
                 region.start = 1
 
-            if region.end is None and self._estimate_region_bounds:
+            if region.end is None:
                 chromosome_lengths = self.chromosome_lengths
                 if region.chromosome in chromosome_lengths:
                     region.end = chromosome_lengths[region.chromosome]
@@ -844,7 +896,7 @@ class RegionBased(object):
         :param region: String or class:`~GenomicRegion`
                        object for which covered bins will
                        be returned.
-        :return: slice
+        :return: slice (``slice(0, 0)`` if no bin overlaps the region)
         """
         region = self._convert_region(region)
 
@@ -852,26 +904,34 @@ class RegionBased(object):
         end_ix = None
         for i, r in enumerate(self.regions):
             ix = r.ix if hasattr(r, 'ix') and r.ix is not None else i
-            if not (r.chromosome == region.chromosome and r.start <= region.end and r.end >= region.start):
+            if r.chromosome != region.chromosome:
+                continue
+            # missing bounds (e.g. Tabix does not estimate them) are open-ended
+            if region.end is not None and r.start > region.end:
+                continue
+            if region.start is not None and r.end < region.start:
                 continue
             if start_ix is None:
                 start_ix = ix
-                end_ix = ix + 1
-                continue
             end_ix = ix + 1
+        if start_ix is None:
+            return slice(0, 0)
         return slice(start_ix, end_ix)
 
     def find_region(self, query_regions, _regions_dict=None, _region_ends=None, _chromosomes=None):
         """
-        Find the region that is at the center of a region.
+        Find the region that contains the center of a query region.
+
+        Assumes that the regions on each chromosome are sorted and do
+        not overlap.
 
         :param query_regions: Region selector string, :class:~GenomicRegion, or
                               list of the former
-        :return: index (or list of indexes) of the region at the center of the
-                 query region
+        :return: :class:`~GenomicRegion` (or list of regions) containing the
+                 center of the query region, None where no region does
         """
         is_single = False
-        if isinstance(query_regions, string_types):
+        if isinstance(query_regions, str):
             is_single = True
             query_regions = [GenomicRegion.from_string(query_regions)]
 
@@ -895,7 +955,7 @@ class RegionBased(object):
 
         hit_regions = []
         for query_region in query_regions:
-            if isinstance(query_region, string_types):
+            if isinstance(query_region, str):
                 query_region = GenomicRegion.from_string(query_region)
 
             if query_region.chromosome not in chromosomes:
@@ -905,9 +965,12 @@ class RegionBased(object):
             center = query_region.start + (query_region.end - query_region.start) / 2
             ix = bisect_left(region_ends[query_region.chromosome], center)
             try:
-                hit_regions.append(regions_dict[query_region.chromosome][ix])
+                hit_region = regions_dict[query_region.chromosome][ix]
             except IndexError:
                 hit_regions.append(None)
+                continue
+            # the center may fall into a gap before the next region
+            hit_regions.append(hit_region if hit_region.start <= center else None)
         if is_single:
             return hit_regions[0]
         return hit_regions
@@ -1026,6 +1089,9 @@ class RegionBased(object):
         """
         Bin a given set of intervals into a fixed number of bins.
 
+        Bin boundaries are rounded to whole base pairs, so bins may
+        differ in size by 1 bp; together they cover the whole range.
+
         :param intervals: iterator of tuples (start, end, score)
         :param bins: Number of bins to divide the region into
         :param interval_range: Optional. Tuple (start, end) in base pairs
@@ -1050,6 +1116,9 @@ class RegionBased(object):
             except (IndexError, TypeError):
                 raise ValueError("intervals cannot be None or length 0 if not providing interval_range!")
 
+        if isinstance(interval_range, GenomicRegion):
+            interval_range = (interval_range.start, interval_range.end)
+
         bin_size = (interval_range[1] - interval_range[0] + 1) / bins
         logger.debug("Bin size: {}".format(bin_size))
 
@@ -1063,6 +1132,9 @@ class RegionBased(object):
                                   nan_replacement=None, zero_to_nan=False):
         """
         Bin a given set of intervals into bins with a fixed size.
+
+        If the range is not a multiple of bin_size, the last bin is
+        shorter and ends at the end of the range.
 
         :param intervals: iterator of tuples (start, end, score)
         :param bin_size: Size of each bin in base pairs
@@ -1099,69 +1171,59 @@ class RegionBased(object):
     @staticmethod
     def _bin_intervals_equidist(intervals, bin_size, interval_range, bins=None, smoothing_window=None,
                                 nan_replacement=None, zero_to_nan=False):
-        bin_size = str_to_int(bin_size)
-        if bins is None:
-            bins = int((interval_range[1] - interval_range[0] + 1) / bin_size + .5)
+        """
+        Bin (start, end, score) intervals into consecutive bins covering interval_range.
 
-        current_interval = 0
-        bin_coordinates = []
+        All coordinates are 1-based and closed. If bins is None, bin_size must
+        be a whole number of base pairs and the last bin is shortened to end at
+        the end of the range. If bins is given, bin_size may be fractional and
+        bin boundaries are rounded to whole base pairs.
+
+        The score of a bin is the mean of the overlapping interval scores,
+        weighted by the number of base pairs each interval overlaps the bin.
+        """
+        range_start, range_end = int(interval_range[0]), int(interval_range[1])
+        if bins is None:
+            bin_size = str_to_int(bin_size)
+            bins = max(1, int(math.ceil((range_end - range_start + 1) / bin_size)))
+            bin_coordinates = [(range_start + i * bin_size,
+                                min(range_end, range_start + (i + 1) * bin_size - 1))
+                               for i in range(bins)]
+        else:
+            bin_coordinates = [(range_start + int(i * bin_size + 0.5),
+                                range_start + int((i + 1) * bin_size + 0.5) - 1)
+                               for i in range(bins)]
+
+        intervals = [(int(interval[0]), int(interval[1]), interval[2]) for interval in intervals]
+        for previous, interval in zip(intervals, intervals[1:]):
+            if interval[0] < previous[0]:
+                raise ValueError("Intervals / regions must be sorted by start coordinate for binning!")
+
+        values = []
+        for start, end, value in intervals:
+            if zero_to_nan and abs(value) < 10e-8:
+                value = np.nan
+            if not np.isfinite(value):
+                value = nan_replacement
+            values.append(value)
+
         bin_weighted_sum = [0.0] * bins
         bin_weighted_count = [0.0] * bins
-        bin_start = interval_range[0]
-        last_start = intervals[0][0]
-        for bin_counter in range(bins):
-            bin_end = int(interval_range[0] + bin_size + (bin_size * bin_counter) + 0.5) - 1
-            bin_coordinates.append((bin_start, bin_end))
+        first_interval = 0
+        for bin_counter, (bin_start, bin_end) in enumerate(bin_coordinates):
+            # intervals ending before this bin cannot overlap any later bin either
+            while first_interval < len(intervals) and intervals[first_interval][1] < bin_start:
+                first_interval += 1
 
-            if current_interval < len(intervals):
-                interval = intervals[current_interval]
-                if last_start > interval[0]:
-                    raise ValueError("Intervals / regions must be sorted by start coordinate for binning!")
-                last_start = interval[0]
-            else:
-                interval = None
-
-            # add all successive, fully-contained intervals to bin
-            while interval is not None and (interval[0] <= interval[1] <= bin_end and interval[1] >= bin_start):
-                value = interval[2]
-                if zero_to_nan and value < 10e-8:
-                    value = np.nan
-
-                if not np.isfinite(value):
-                    if nan_replacement is not None:
-                        value = nan_replacement
-                    else:
-                        value = None
-
-                if value is not None:
-                    f = (interval[1] + 1 - interval[0]) / bin_size
-                    bin_weighted_sum[bin_counter] += f * value
-                    bin_weighted_count[bin_counter] += f
-
-                current_interval += 1
-                if current_interval < len(intervals):
-                    interval = intervals[current_interval]
-                else:
-                    interval = None
-
-            # add partially-contained interval to bin
-            if interval is not None and (interval[0] <= bin_end and interval[1] >= bin_start):
-                value = interval[2]
-                if zero_to_nan and value < 10e-8:
-                    value = np.nan
-
-                if not np.isfinite(value):
-                    if nan_replacement is not None:
-                        value = nan_replacement
-                    else:
-                        value = None
-
-                if value is not None:
-                    f = (min(bin_end, interval[1] + 1) - max(bin_start, interval[0])) / bin_size
-                    bin_weighted_sum[bin_counter] += f * value
-                    bin_weighted_count[bin_counter] += f
-
-            bin_start = bin_end + 1
+            i = first_interval
+            while i < len(intervals) and intervals[i][0] <= bin_end:
+                start, end, _ = intervals[i]
+                value = values[i]
+                overlap = min(bin_end, end) - max(bin_start, start) + 1
+                if overlap > 0 and value is not None:
+                    bin_weighted_sum[bin_counter] += overlap * value
+                    bin_weighted_count[bin_counter] += overlap
+                i += 1
 
         with np.errstate(divide='ignore', invalid='ignore'):
             result = np.true_divide(bin_weighted_sum, bin_weighted_count)
@@ -1192,11 +1254,11 @@ class RegionBased(object):
                        (chromosome, start, end) or 4 (ix, chromosome,
                        start, end).
         """
-        ix = -1
+        ix = None
 
         if isinstance(region, GenomicRegion):
             return self._add_region(region.copy(), *args, **kwargs)
-        elif isinstance(region, string_types):
+        elif isinstance(region, str):
             return self._add_region(GenomicRegion.from_string(region), *args, **kwargs)
         elif type(region) is dict:
             return self._add_region(GenomicRegion(**copy.copy(region)), *args, **kwargs)
@@ -1227,7 +1289,8 @@ class RegionBased(object):
         """
         regions_dict = dict()
         for i, r in enumerate(self.regions):
-            regions_dict[getattr(r, 'ix', i)] = r
+            ix = getattr(r, 'ix', None)
+            regions_dict[ix if ix is not None else i] = r
         return regions_dict
 
     def to_bed(self, file_name, subset=None, **kwargs):
@@ -1288,7 +1351,7 @@ class RegionWrapper(RegionBased):
     On initialisation these trees will be generated, which might take some time.
     """
     def __init__(self, regions):
-        super(RegionWrapper, self).__init__()
+        super().__init__()
 
         self._regions = []
         for i, region in enumerate(regions):
@@ -1344,15 +1407,31 @@ class PbtRegion(GenomicRegion):
     def __init__(self, interval):
         self._interval = interval
 
-    def __getattr__(self, item):
+    def _interval_attrs(self):
         try:
-            return self._interval.attrs[item]
+            return self._interval.attrs
+        except ValueError:
+            # pybedtools cannot parse an empty ('.') GFF attribute column
+            return {}
+
+    def __getattr__(self, item):
+        # never look up special or private names on the interval: without this,
+        # copy and pickle recurse infinitely while _interval is not yet set
+        if item.startswith('_'):
+            raise AttributeError(item)
+        try:
+            return self._interval_attrs()[item]
         except KeyError:
             return getattr(self._interval, item)
 
     @property
     def chromosome(self):
         return self._interval.chrom
+
+    @property
+    def start(self):
+        # pybedtools reports 0-based starts for BED and GFF alike
+        return self._interval.start + 1
 
     @property
     def strand(self):
@@ -1385,26 +1464,29 @@ class PbtRegion(GenomicRegion):
             warnings.warn("Pybedtools could not retrieve interval name. Continuing anyways.")
         return None
 
+    # source, feature and frame are '.' (the GFF "missing" value) for non-GFF intervals
+
     @property
     def source(self):
         if self._interval.file_type == 'gff':
             return self._interval.fields[1]
-        return None
+        return '.'
 
     @property
     def feature(self):
         if self._interval.file_type == 'gff':
             return self._interval.fields[2]
-        return None
+        return '.'
 
     @property
     def frame(self):
-        if self._interval.file_type == 'gff':
-            return self._interval.fields[7] if len(self._interval.fields) > 7 else '.'
+        if self._interval.file_type == 'gff' and len(self._interval.fields) > 7:
+            return self._interval.fields[7]
+        return '.'
 
     @property
     def attributes(self):
-        a = set(self.attrs.keys())
+        a = set(self._interval_attrs().keys())
         a.add('chromosome')
         a.add('start')
         a.add('end')
@@ -1417,9 +1499,45 @@ class PbtRegion(GenomicRegion):
             a.add('frame')
         return list(a)
 
+    # PbtRegion is a read-only view of an interval, so these always return a copy
+
     def expand(self, *args, **kwargs):
         kwargs['copy'] = True
         return GenomicRegion.expand(self, *args, **kwargs)
+
+    def fix_chromosome(self, copy=True):
+        return GenomicRegion.fix_chromosome(self, copy=True)
+
+
+class _BedIntervals:
+    """
+    Value of :attr:`Bed.intervals`.
+
+    pybedtools' ``BedTool.intervals`` (an ``IntervalFile``) has the same name
+    as the :meth:`RegionBased.intervals` alias of
+    :meth:`RegionBased.region_intervals`. This object supports both: calling
+    it runs region_intervals, and any other use (iteration, ``all_hits``, ...)
+    goes to the IntervalFile.
+    """
+    def __init__(self, bed):
+        self._bed = bed
+        self._interval_file = None
+
+    def __call__(self, *args, **kwargs):
+        return self._bed.region_intervals(*args, **kwargs)
+
+    def _file(self):
+        if self._interval_file is None:
+            self._interval_file = pybedtools.BedTool.intervals.fget(self._bed)
+        return self._interval_file
+
+    def __iter__(self):
+        return iter(self._file())
+
+    def __getattr__(self, name):
+        if name.startswith('__'):
+            raise AttributeError(name)
+        return getattr(self._file(), name)
 
 
 class Bed(pybedtools.BedTool, RegionBased):
@@ -1440,17 +1558,28 @@ class Bed(pybedtools.BedTool, RegionBased):
     def __enter__(self):
         return self
 
-    def _region_iter(self, lazy=False, *args, **kwargs):
-        if lazy:
-            lazy_region = PbtRegion(None)
-        else:
-            lazy_region = None
+    @property
+    def intervals(self):
+        """
+        Callable like :meth:`RegionBased.intervals`; otherwise behaves like
+        pybedtools' ``BedTool.intervals`` (see :class:`_BedIntervals`).
+        """
+        return _BedIntervals(self)
 
-        for interval in self.intervals:
+    def _interval_file(self):
+        return pybedtools.BedTool.intervals.fget(self)
+
+    def _lazy_region(self):
+        return PbtRegion(None)
+
+    def _region_iter(self, lazy=False, *args, **kwargs):
+        lazy_region = self._lazy_region() if lazy else None
+
+        for interval in self._interval_file():
             yield self._interval_to_region(interval, lazy_region=lazy_region)
 
     def _get_regions(self, item, *args, **kwargs):
-        if isinstance(item, string_types):
+        if isinstance(item, str):
             item = GenomicRegion.from_string(item)
 
         if not isinstance(item, GenomicRegion):
@@ -1465,7 +1594,8 @@ class Bed(pybedtools.BedTool, RegionBased):
                     regions.append(self._interval_to_region(interval))
                 return regions
 
-        start = item.start if item.start is not None else 1
+        # pybedtools intervals are 0-based, half-open
+        start = item.start - 1 if item.start is not None else 0
 
         query_interval = pybedtools.cbedtools.Interval(chrom=item.chromosome,
                                                        start=start,
@@ -1473,22 +1603,21 @@ class Bed(pybedtools.BedTool, RegionBased):
 
         regions = []
         for interval in self.all_hits(query_interval):
-            region = self._interval_to_region(interval)
-            regions.append(region)
+            # all_hits also reports intervals that only touch the query
+            if interval.start < item.end and interval.end > start:
+                regions.append(self._interval_to_region(interval))
         return regions
 
     def _region_subset(self, region, lazy=False, *args, **kwargs):
-        if lazy:
-            lazy_region = PbtRegion(None)
-        else:
-            lazy_region = None
+        lazy_region = self._lazy_region() if lazy else None
+        # i.start is 0-based, region is 1-based closed: overlap if i.start + 1 <= region.end
         for interval in self.filter(lambda i: i.chrom == region.chromosome
-                                              and i.start <= region.end
+                                              and i.start < region.end
                                               and i.end >= region.start):
             yield self._interval_to_region(interval, lazy_region=lazy_region)
 
     def _region_len(self):
-        return sum(1 for _ in self.intervals)
+        return sum(1 for _ in self._interval_file())
 
     def _interval_to_region(self, interval, lazy_region=None):
         if lazy_region is None:
@@ -1501,36 +1630,49 @@ class Bed(pybedtools.BedTool, RegionBased):
         """
         Merge overlapping BED intervals.
 
-        :param stat: Function to use for scoring the merged interval.
+        Intervals are merged if they overlap by at least one base;
+        adjacent intervals are kept separate.
+
+        :param stat: Function to use for scoring the merged interval. It
+                     receives an array of 1-based, closed (start, end, score)
+                     rows, one per merged interval.
         :param sort: Sort bed file intervals by position before merging.
-        :return: iterator of merged intervals
+                     Only set to False if the file is already sorted.
+        :return: iterator of merged pybedtools Intervals (0-based, half-open)
         """
-        if sort:
-            bed = self
-        else:
-            bed = self.sort()
+        # sort in Python: pybedtools' sort() needs the bedtools executable
+        bed = sorted(self, key=lambda i: (i.chrom, i.start, i.end)) if sort else self
+
+        def _score(interval):
+            try:
+                return float(interval.score)
+            except (TypeError, ValueError):
+                return np.nan
+
+        def _merge(group):
+            scores = np.array([(i.start + 1, i.end, _score(i)) for i in group], dtype=float)
+            return pybedtools.Interval(group[0].chrom,
+                                       min(i.start for i in group),
+                                       max(i.end for i in group),
+                                       name=group[0].name,
+                                       score="{:0.6f}".format(stat(scores)),
+                                       strand=group[0].strand)
 
         current_intervals = []
+        current_end = None
         for interval in bed:
-            if len(current_intervals) == 0 or (current_intervals[-1].start < interval.end and
-                                               current_intervals[-1].end > interval.start and
-                                               current_intervals[-1].chrom == interval.chrom):
+            if current_intervals and interval.chrom == current_intervals[0].chrom \
+                    and interval.start < current_end:
                 current_intervals.append(interval)
+                current_end = max(current_end, interval.end)
             else:
-                # merge
-                intervals = np.array([(current.start, current.end,
-                                       float(current.score) if current.score != '.' else np.nan)
-                                      for current in current_intervals])
-                merged_score = "{:0.6f}".format(stat(intervals))
-                merged_strand = current_intervals[0].strand
-                merged_start = min(intervals[:, 0])
-                merged_end = max(intervals[:, 1])
-                merged_chrom = current_intervals[0].chrom
-                merged_name = current_intervals[0].name
-                merged_interval = pybedtools.Interval(merged_chrom, merged_start, merged_end, name=merged_name,
-                                                      score=merged_score, strand=merged_strand)
+                if current_intervals:
+                    yield _merge(current_intervals)
                 current_intervals = [interval]
-                yield merged_interval
+                current_end = interval.end
+
+        if current_intervals:
+            yield _merge(current_intervals)
 
 
 class Bedpe(Bed):
@@ -1549,6 +1691,9 @@ class Bedpe(Bed):
     @property
     def file_type(self):
         return 'bedpe'
+
+    def _lazy_region(self):
+        return GenomicRegion(chromosome=None, start=0, end=0)
 
     def _interval_to_region(self, interval, lazy_region=None):
         fields = interval.fields
@@ -1576,16 +1721,20 @@ class Bedpe(Bed):
         except IndexError:
             strand2 = '.'
 
+        # BEDPE starts are 0-based
+        start1 = int(fields[1]) + 1
+        start2 = int(fields[4]) + 1
+
         if lazy_region is None:
-            return GenomicRegion(chromosome=fields[0], start=int(fields[1]), end=int(fields[2]),
-                                 chromosome1=fields[0], start1=int(fields[1]), end1=int(fields[2]),
-                                 chromosome2=fields[3], start2=int(fields[4]), end2=int(fields[5]),
+            return GenomicRegion(chromosome=fields[0], start=start1, end=int(fields[2]),
+                                 chromosome1=fields[0], start1=start1, end1=int(fields[2]),
+                                 chromosome2=fields[3], start2=start2, end2=int(fields[5]),
                                  strand=strand1, strand1=strand1, strand2=strand2,
                                  score=score, fields=fields,
                                  name=name)
-        lazy_region.update(chromosome=fields[0], start=int(fields[1]), end=int(fields[2]),
-                           chromosome1=fields[0], start1=int(fields[1]), end1=int(fields[2]),
-                           chromosome2=fields[3], start2=int(fields[4]), end2=int(fields[5]),
+        lazy_region.update(chromosome=fields[0], start=start1, end=int(fields[2]),
+                           chromosome1=fields[0], start1=start1, end1=int(fields[2]),
+                           chromosome2=fields[3], start2=start2, end2=int(fields[5]),
                            strand=strand1, strand1=strand1, strand2=strand2,
                            score=score, fields=fields,
                            name=name)
@@ -1619,7 +1768,7 @@ class BigWig(RegionBased):
     """
     def __init__(self, bw):
         RegionBased.__init__(self)
-        if isinstance(bw, string_types):
+        if isinstance(bw, str):
             bw = pyBigWig.open(bw)
         self.bw = bw
         self._intervals = None
@@ -1643,7 +1792,9 @@ class BigWig(RegionBased):
         chromosome_lengths = self.chromosome_lengths
         chromosomes = self.chromosomes()
         for chromosome in chromosomes:
-            for start, end, score in self.bw.intervals(chromosome, 1, chromosome_lengths[chromosome]):
+            # pyBigWig returns None for a chromosome without data
+            intervals = self.bw.intervals(chromosome, 0, chromosome_lengths[chromosome]) or []
+            for start, end, score in intervals:
                 if lazy_region is None:
                     yield GenomicRegion(chromosome=chromosome, start=start + 1, end=end, score=score)
                 else:
@@ -1651,7 +1802,7 @@ class BigWig(RegionBased):
                     yield lazy_region
 
     def _get_regions(self, item, *args, **kwargs):
-        if isinstance(item, string_types):
+        if isinstance(item, str):
             item = GenomicRegion.from_string(item)
 
         if not isinstance(item, GenomicRegion):
@@ -1682,8 +1833,18 @@ class BigWig(RegionBased):
         if self._intervals is None:
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
+                # pyBigWig takes 0-based, half-open coordinates and
+                # rejects queries reaching past the chromosome end
+                chromosome_length = self.bw.chroms(region.chromosome)
+                if chromosome_length is None:
+                    return []
+                start = region.start if region.start is not None else 1
+                end = chromosome_length if region.end is None else min(region.end, chromosome_length)
                 try:
-                    intervals = self.bw.intervals(region.chromosome, region.start, region.end)
+                    if start - 1 >= end:
+                        intervals = None
+                    else:
+                        intervals = self.bw.intervals(region.chromosome, start - 1, end)
                 except RuntimeError:
                     logger.debug("Invalid interval bounds? {}".format(region))
                     raise
@@ -1729,16 +1890,23 @@ class BigWig(RegionBased):
         self._intervals = dict()
         for chromosome in self.bw.chroms().keys():
             chromosome_intervals = []
-            for start, end, score in self.bw.intervals(chromosome):
+            # pyBigWig returns None for a chromosome without data
+            for start, end, score in self.bw.intervals(chromosome) or []:
                 interval = intervaltree.Interval(start, end, data=score)
                 chromosome_intervals.append(interval)
 
             self._intervals[chromosome] = intervaltree.IntervalTree(chromosome_intervals)
 
     def _memory_intervals(self, region):
-        chromosome_intervals = self._intervals[region.chromosome]
+        chromosome_intervals = self._intervals.get(region.chromosome)
+        if chromosome_intervals is None:
+            return []
+        start = region.start - 1 if region.start is not None else 0
+        end = region.end if region.end is not None else chromosome_intervals.end()
+        if start >= end:
+            return []
         return [(interval.begin, interval.end, interval.data)
-                for interval in sorted(chromosome_intervals[region.start - 1:region.end],
+                for interval in sorted(chromosome_intervals[start:end],
                                        key=lambda r: r[0])]
 
     def region_stats(self, region, bins=1, stat='mean'):
@@ -1750,7 +1918,7 @@ class BigWig(RegionBased):
         :param stat: name of statistic to use (default: mean)
         :return: interval stats
         """
-        if isinstance(region, string_types):
+        if isinstance(region, str):
             region = GenomicRegion.from_string(region)
 
         chroms = self.bw.chroms()
@@ -1764,6 +1932,24 @@ class BigWig(RegionBased):
         return self.region_intervals(region, bins=bins, bin_size=bin_size, smoothing_window=smoothing_window,
                                      nan_replacement=nan_replacement, zero_to_nan=zero_to_nan,
                                      *args, **kwargs)
+
+
+def _strand_from_field(fields, index):
+    """Strand column of a BED or GFF line: '+' -> 1, '-' -> -1, anything else or missing -> None."""
+    try:
+        s = fields[index]
+    except IndexError:
+        return None
+    if s == '+':
+        return 1
+    if s == '-':
+        return -1
+    return None
+
+
+def _int_list(field):
+    """Parse a comma-separated BED12 list, allowing the usual trailing comma."""
+    return [int(s) for s in field.split(',') if s != '']
 
 
 class BedRegion(GenomicRegion):
@@ -1791,7 +1977,8 @@ class BedRegion(GenomicRegion):
 
     @property
     def start(self):
-        return int(self.fields[1])
+        # BED starts are 0-based
+        return int(self.fields[1]) + 1
 
     @property
     def end(self):
@@ -1806,23 +1993,27 @@ class BedRegion(GenomicRegion):
 
     @property
     def strand(self):
-        try:
-            s = self.fields[5]
-            return -1 if s == '-' else 1
-        except IndexError:
-            return 1
+        return _strand_from_field(self.fields, 5)
 
     @property
     def score(self):
         try:
             return float(self.fields[4])
         except (IndexError, ValueError):
-            return np.nan
+            pass
+
+        if len(self.fields) == 4:  # likely bedGraph!
+            try:
+                return float(self.fields[3])
+            except ValueError:
+                pass
+
+        return np.nan
 
     @property
     def thick_start(self):
         try:
-            return int(self.fields[6])
+            return int(self.fields[6]) + 1
         except IndexError:
             return None
 
@@ -1850,14 +2041,14 @@ class BedRegion(GenomicRegion):
     @property
     def block_sizes(self):
         try:
-            return [int(s) for s in self.fields[10].split(',')]
+            return _int_list(self.fields[10])
         except IndexError:
             return None
 
     @property
     def block_starts(self):
         try:
-            return [int(s) for s in self.fields[11].split(',')]
+            return _int_list(self.fields[11])
         except IndexError:
             return None
 
@@ -1887,15 +2078,22 @@ class GffRegion(GenomicRegion):
         if self._attribute_dict is None:
             self._attribute_dict = dict()
 
-            attribute_fields = re.split(";\s*", self.fields[8])
+            attribute_fields = re.split(r";\s*", self.fields[8])
             for field in attribute_fields:
-                try:
-                    key, value = shlex.split(field)
-                except ValueError:
+                field = field.strip()
+                # GFF3: key=value (the value may contain spaces)
+                gff3 = re.match(r'^([^\s=]+)\s*=\s*(.*)$', field)
+                if gff3 is not None:
+                    key, value = gff3.groups()
+                else:
+                    # GTF: key "value"
                     try:
-                        key, value = re.split('=', field)
+                        tokens = shlex.split(field)
                     except ValueError:
+                        tokens = field.split(None, 1)
+                    if len(tokens) < 2:
                         continue
+                    key, value = tokens[0], ' '.join(tokens[1:])
                 self._attribute_dict[key] = value
         return self._attribute_dict
 
@@ -1935,22 +2133,86 @@ class GffRegion(GenomicRegion):
 
     @property
     def strand(self):
-        try:
-            s = self.fields[6]
-            return -1 if s == '-' else 1
-        except IndexError:
-            return 1
+        return _strand_from_field(self.fields, 6)
 
     @property
     def score(self):
         try:
-            return float(self.fields[4])
+            return float(self.fields[5])
         except (IndexError, ValueError):
             return np.nan
 
     @property
     def frame(self):
         return self.fields[7]
+
+
+class VcfRegion(GenomicRegion):
+    """
+    Represents a VCF file line.
+
+    The region spans the reference allele: start is POS (VCF is 1-based),
+    end is POS + len(REF) - 1.
+    """
+    def __init__(self, vcf_line, ix=None):
+        try:
+            self.fields = vcf_line.split("\t")
+        except AttributeError:
+            self.fields = vcf_line
+        self.ix = ix
+
+    @property
+    def attributes(self):
+        return ['ix', 'chromosome', 'start', 'end', 'name', 'ref', 'alt', 'score', 'filter', 'info']
+
+    @property
+    def chromosome(self):
+        return self.fields[0]
+
+    @property
+    def start(self):
+        return int(self.fields[1])
+
+    @property
+    def end(self):
+        return self.start + max(1, len(self.ref)) - 1
+
+    @property
+    def name(self):
+        return None if self.fields[2] == '.' else self.fields[2]
+
+    @property
+    def ref(self):
+        return self.fields[3]
+
+    @property
+    def alt(self):
+        return self.fields[4].split(',')
+
+    @property
+    def score(self):
+        try:
+            return float(self.fields[5])
+        except (IndexError, ValueError):
+            return np.nan
+
+    @property
+    def filter(self):
+        try:
+            return self.fields[6]
+        except IndexError:
+            return None
+
+    @property
+    def info(self):
+        try:
+            return self.fields[7]
+        except IndexError:
+            return None
+
+    @property
+    def strand(self):
+        return None
 
 
 class Tabix(RegionBased):
@@ -1969,13 +2231,13 @@ class Tabix(RegionBased):
         if preset is None:
             preset = self.file_type
 
-        if isinstance(preset, string_types):
+        if isinstance(preset, str):
             if preset == 'gff' or preset == 'gtf':
                 self._region_object = GffRegion
             elif preset == 'bed' or preset == 'bdg':
                 self._region_object = BedRegion
             elif preset == 'vcf':
-                self._region_object = BedRegion
+                self._region_object = VcfRegion
             else:
                 raise ValueError("Preset {} not valid".format(preset))
         else:
@@ -2003,7 +2265,9 @@ class Tabix(RegionBased):
 
     def _region_subset(self, region, *args, **kwargs):
         try:
-            for fields in self._file.fetch(region.chromosome, region.start, region.end):
+            # pysam fetch takes 0-based, half-open coordinates
+            start = region.start - 1 if region.start is not None else None
+            for fields in self._file.fetch(region.chromosome, start, region.end):
                 yield self._region_object(fields)
         except ValueError:
             if region.chromosome not in self.chromosomes():
@@ -2015,11 +2279,24 @@ class Tabix(RegionBased):
         return self._file.contigs
 
     @staticmethod
-    def to_tabix(file_name, preset=None, _tabix_path='tabix'):
-        tabix_command = [_tabix_path]
-        if preset is not None:
-            tabix_command += ['-p', preset]
-        tabix_command += file_name
+    def to_tabix(file_name, preset=None):
+        """
+        Compress (bgzip) and index a BED, GFF/GTF or VCF file with tabix.
+
+        The original file is kept.
+
+        :param file_name: Path to the input file
+        :param preset: 'bed', 'gff' or 'vcf'. Guessed from the file
+                       extension if None.
+        :return: :class:`~Tabix` for the compressed, indexed file
+        """
+        if preset is None:
+            extension = os.path.splitext(file_name)[1][1:].lower()
+            preset = {'bdg': 'bed', 'bedgraph': 'bed', 'gtf': 'gff', 'gff3': 'gff'}.get(extension, extension)
+        if preset not in ('bed', 'gff', 'vcf'):
+            raise ValueError("Cannot tabix-index {} (preset: {})".format(file_name, preset))
+        compressed = pysam.tabix_index(file_name, preset=preset, force=True, keep_original=True)
+        return Tabix(compressed, preset=preset)
 
 
 class GenomicDataFrame(pandas.DataFrame, RegionBased):
@@ -2030,6 +2307,9 @@ class GenomicDataFrame(pandas.DataFrame, RegionBased):
     chromosome
     start
     end
+
+    Coordinates in the start and end columns must be 1-based and
+    inclusive, like those of :class:`~GenomicRegion`.
 
     """
     def __init__(self, *args, **kwargs):
@@ -2059,25 +2339,44 @@ class GenomicDataFrame(pandas.DataFrame, RegionBased):
         else:
             lazy_region = None
 
-        df_sub = self.query('chromosome == "{}" and start < {} and end > {}'.format(
-            region.chromosome, region.end, region.start
-        ))
-        for index, row in df_sub.iterrows():
-            yield self._row_to_region(row, ix=index, lazy_region=lazy_region)
+        mask = self['chromosome'] == region.chromosome
+        if region.end is not None:
+            mask &= self['start'] <= region.end
+        if region.start is not None:
+            mask &= self['end'] >= region.start
+        # ix is the row position, as in _region_iter
+        positions = np.flatnonzero(mask.values)
+        for position, (_, row) in zip(positions, self.iloc[positions].iterrows()):
+            yield self._row_to_region(row, ix=int(position), lazy_region=lazy_region)
 
     def _region_len(self):
         return self.shape[0]
 
     def _get_regions(self, item, *args, **kwargs):
-        df_sub = self.iloc[item]
+        # ix is the row position, as in _region_iter
+        positions = np.arange(self.shape[0])[item]
 
         # single row selected
-        if isinstance(df_sub, pandas.Series):
-            return self._row_to_region(df_sub)
+        if np.ndim(positions) == 0:
+            return self._row_to_region(self.iloc[int(positions)], ix=int(positions))
 
         # multiple rows selected
-        return [self._row_to_region(row, ix=index)
-                for index, row in df_sub.iterrows()]
+        return [self._row_to_region(row, ix=int(position))
+                for position, (_, row) in zip(positions, self.iloc[positions].iterrows())]
+
+    def __contains__(self, item):
+        """
+        Region containment for regions and region strings, column
+        membership (as for a DataFrame) for column names.
+        """
+        if isinstance(item, GenomicRegion):
+            return self.contains(item)
+        if isinstance(item, str) and item not in self.columns:
+            try:
+                return self.contains(item)
+            except ValueError:
+                return False
+        return pandas.DataFrame.__contains__(self, item)
 
     def chromosomes(self):
         try:
@@ -2087,7 +2386,7 @@ class GenomicDataFrame(pandas.DataFrame, RegionBased):
                                  "MUST contain 'chromosome' column")
 
     def _sub_rows(self, region):
-        if isinstance(region, string_types):
+        if isinstance(region, str):
             region = GenomicRegion.from_string(region)
 
         if isinstance(region, GenomicRegion):
@@ -2096,7 +2395,7 @@ class GenomicDataFrame(pandas.DataFrame, RegionBased):
             regions = region
 
         for r in regions:
-            if isinstance(r, string_types):
+            if isinstance(r, str):
                 r = GenomicRegion.from_string(r)
 
             query = ''
