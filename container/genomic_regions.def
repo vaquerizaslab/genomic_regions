@@ -1,0 +1,52 @@
+Bootstrap: docker
+From: mambaorg/micromamba:1.5.10
+
+# Test environment for genomic_regions: runtime dependencies from setup.py,
+# plus pytest and the htslib/bedtools command-line tools (tabix, bgzip, bedtools)
+# so that TestTabix runs instead of being skipped.
+#
+# The package itself is NOT installed in the image; tests run against the
+# checkout via PYTHONPATH, so code changes need no rebuild.
+#
+# Build (from the repo root; host /tmp is small, so build in /dev/shm):
+#   mkdir -p /dev/shm/$USER-apptainer-tmp
+#   APPTAINER_TMPDIR=/dev/shm/$USER-apptainer-tmp \
+#     apptainer build --fakeroot container/genomic_regions.sif container/genomic_regions.def
+#
+# Run the test suite (from the repo root):
+#   apptainer run container/genomic_regions.sif
+#   apptainer run container/genomic_regions.sif genomic_regions/test/test_regions.py::TestBed -v
+#
+# Run anything else against the checkout:
+#   apptainer exec --env PYTHONPATH=$PWD container/genomic_regions.sif python .tmp/handover/repro/repro.py
+
+%post
+    micromamba install -y -n base -c conda-forge -c bioconda \
+        python=3.11 \
+        pandas \
+        numpy \
+        "pybedtools>=0.8.0" \
+        pysam \
+        pybigwig \
+        intervaltree \
+        pytest \
+        htslib \
+        bedtools
+    micromamba clean -a -y
+
+%environment
+    export MAMBA_ROOT_PREFIX=/opt/conda
+    export PATH=/opt/conda/bin:$PATH
+
+%runscript
+    export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+    if [ $# -eq 0 ]; then
+        exec python -m pytest genomic_regions/test
+    fi
+    exec python -m pytest "$@"
+
+%test
+    python -c "import pybedtools, pysam, pyBigWig, intervaltree, pandas, numpy, pytest"
+    tabix --version | head -1
+    bgzip --version | head -1
+    bedtools --version
